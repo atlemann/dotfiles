@@ -79,7 +79,10 @@ in
 
   emacs.enable = true;
 
-  wm.i3.enable = true;
+  wm.i3 = {
+    enable = true;
+    barFontSize = 9.0;
+  };
 
   ext.virtualization = {
     core.enable = true;
