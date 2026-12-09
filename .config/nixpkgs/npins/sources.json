@@ -9,9 +9,9 @@
       },
       "branch": "master",
       "submodules": false,
-      "revision": "f2fb15514bcc68a8d6ab898a7feec5098c1b33df",
-      "url": "https://github.com/nix-community/emacs-overlay/archive/f2fb15514bcc68a8d6ab898a7feec5098c1b33df.tar.gz",
-      "hash": "sha256-DA/V0QZSinJ5Tbzx4cajBPjhfWhH/lwPXQ+j9HWoxR4="
+      "revision": "875ac0e1c6bfacc2fdca81421e2b06ade5307c00",
+      "url": "https://github.com/nix-community/emacs-overlay/archive/875ac0e1c6bfacc2fdca81421e2b06ade5307c00.tar.gz",
+      "hash": "sha256-VJ4hhgPbJvrseMXwRg6AmWE0jvCAkK4gTmnhhhjjB94="
     },
     "home-manager": {
       "type": "Git",
@@ -22,9 +22,9 @@
       },
       "branch": "release-26.05",
       "submodules": false,
-      "revision": "5643e73425b85ac359ba2aaf83deae8ce1cd7968",
-      "url": "https://github.com/nix-community/home-manager/archive/5643e73425b85ac359ba2aaf83deae8ce1cd7968.tar.gz",
-      "hash": "sha256-Qkh6uNyMsic61gfyOO8VXnC+HEBdti6Xe2kKiMf66O0="
+      "revision": "8427ce843886296bcba163ed3c6ed4368a676362",
+      "url": "https://github.com/nix-community/home-manager/archive/8427ce843886296bcba163ed3c6ed4368a676362.tar.gz",
+      "hash": "sha256-x/SIRUpSU0EhjeubHPUexVVUCHiPXn2sgLF+W106x8M="
     },
     "nixpkgs": {
       "type": "Git",
@@ -35,9 +35,9 @@
       },
       "branch": "nixos-unstable",
       "submodules": false,
-      "revision": "04906337b6d53e8bb0eaf0470ae9f070a4d4eb55",
-      "url": "https://github.com/NixOS/nixpkgs/archive/04906337b6d53e8bb0eaf0470ae9f070a4d4eb55.tar.gz",
-      "hash": "sha256-lME2lHoDHAaSHP3/okgiVoJ0icVEvsQH8LeU3We7tcc="
+      "revision": "f13cc2263db2091fb4650f8029eb334455cbde33",
+      "url": "https://github.com/NixOS/nixpkgs/archive/f13cc2263db2091fb4650f8029eb334455cbde33.tar.gz",
+      "hash": "sha256-MUOpxIfAgUwK21CCfOOVW5fUuVQZp0NF0aIqd5iCPYA="
     },
     "stylix": {
       "type": "Git",
