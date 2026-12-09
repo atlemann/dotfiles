@@ -13,11 +13,33 @@ Whose turn it is works like Gerrit's attention set:
     the last note in an unresolved thread, a reviewer is waiting for changes,
     there are no reviewers, or the merge request is ready to merge.
 
+A ⌂ marks the merge requests checked out in a herdr workspace, and the stack's
+header names those workspaces. A worktree has a merge request when its branch
+is the source branch or mr/<iid> as alt-w makes it, or when one of its last
+commits is the merge request's head or, for change/<Change-Id> branches, has
+that Change-Id (so an amend not pushed yet still counts).
+
+Below the stacks, "Merged, still open in herdr" lists the worktree workspaces
+with no open merge request whose own work (the commits not on the remote's
+default branch) is merged: every commit's change/<Change-Id>, or the branch or
+mr/<iid>, was a merged merge request's source branch. A worktree with no
+commits of its own is listed too. Commits not pushed anywhere are counted, so
+you see whether closing the workspace would lose anything.
+
+With MR_DASH_HOST=<ssh target> the checkouts and herdr are on that machine,
+as with `herdr --remote <target>`: the workspace lookup and the worktree,
+interdiff, nit and focus actions run there as `ssh <target> mr-dash ...`, so
+it needs mr-dash installed there too. GitLab is still queried from here.
+
 Usage:
   mr-dash             print the dashboard
   mr-dash -i          browse it in fzf (enter: open in browser, alt-d: diff since
-                      you acted, alt-w: review in a herdr worktree, alt-n: push
-                      its versions to nit, ctrl-r: reload, ?: toggle preview)
+                      you acted, alt-w: review in a herdr worktree, alt-g: go to
+                      the herdr workspace it is checked out in, alt-n: push its
+                      versions to nit, ctrl-r: reload, alt-r: toggle reloading
+                      every 5 minutes, ?: toggle preview)
+  mr-dash --focus <workspace>
+                      focus the herdr workspace
   mr-dash --nit <project> <iid>
                       push every version of the merge request, and of the ones
                       below it, to nit from its worktree, oldest first
@@ -36,9 +58,13 @@ import os
 import re
 import shlex
 import shutil
+import signal
+import socket
 import subprocess
 import sys
+import tempfile
 import textwrap
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
@@ -46,7 +72,7 @@ DETAIL_BATCH = 4  # small queries in parallel beat big ones
 
 DETAIL_FIELDS = """
   iid title webUrl draft sourceBranch targetBranch updatedAt conflicts
-  approvalsLeft
+  approvalsLeft diffHeadSha
   author { username }
   headPipeline { status }
   reviewers { nodes { username bot mergeRequestInteraction { reviewState } } }
@@ -60,11 +86,19 @@ DETAIL_FIELDS = """
 
 
 def graphql(query):
-    out = subprocess.run(
-        ["glab", "api", "graphql", "-f", f"query={query}"],
-        check=True, capture_output=True, text=True,
-    ).stdout
-    data = json.loads(out)
+    # GitLab now and then fails a heavy query (timeout, 5xx); try once more
+    # before giving up, and show glab's own message rather than a traceback.
+    for attempt in range(2):
+        proc = subprocess.run(
+            ["glab", "api", "graphql", "-f", f"query={query}"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode == 0:
+            break
+    else:
+        err = (proc.stderr or proc.stdout).strip() or f"exit {proc.returncode}"
+        sys.exit(f"mr-dash: glab api graphql failed: {err}")
+    data = json.loads(proc.stdout)
     if data.get("errors"):
         sys.exit(f"mr-dash: GraphQL error: {data['errors']}")
     return data["data"]
@@ -142,6 +176,227 @@ def fetch_versions(project, iid):
     return [{"created": parse_time(v["created_at"]), "head": v["head_commit_sha"],
              "base": v["base_commit_sha"], "patch": v.get("patch_id_sha") or v["head_commit_sha"]}
             for v in reversed(json.loads(out.stdout))]
+
+
+# --- herdr workspaces ---------------------------------------------------------
+
+def remote_host():
+    """The ssh target the checkouts and herdr are on, or None for this machine."""
+    return os.environ.get("MR_DASH_HOST") or None
+
+
+def quiet(*cmd):
+    """The command's output, or None if it fails."""
+    try:
+        out = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return out.stdout.strip() if out.returncode == 0 else None
+
+
+def herdr_quiet(*args):
+    out = quiet("herdr", *args)
+    try:
+        return json.loads(out)["result"] if out else None
+    except (ValueError, KeyError):
+        return None
+
+
+def project_path(url):
+    """The GitLab project path in a git remote URL."""
+    path = re.sub(r"^(\w+://[^/]+/|[^:/]+:)", "", url)
+    return path.removesuffix("/").removesuffix(".git")
+
+
+OWN_LIMIT = 100  # a worktree's own commits looked at, HEAD first
+
+
+def default_branch(root):
+    """The remote's default branch, e.g. origin/master."""
+    head = quiet("git", "-C", root, "rev-parse", "--abbrev-ref", "origin/HEAD")
+    if head and head != "origin/HEAD":
+        return head
+    return next((b for b in ("origin/main", "origin/master")
+                 if quiet("git", "-C", root, "rev-parse", "--verify", "-q", b)), None)
+
+
+def own_commits(path, base):
+    """[sha, [Change-Id, ...]] of the worktree's commits not on base, HEAD first."""
+    out = quiet("git", "-C", path, "log", f"-{OWN_LIMIT}",
+                "--format=%H %(trailers:key=Change-Id,valueonly,separator=%x20)",
+                "HEAD", *([f"^{base}"] if base else [])) or ""
+    return [[sha, change] for sha, *change in map(str.split, out.splitlines())]
+
+
+def local_places():
+    """The worktrees in use by herdr workspaces here: workspace, label, branch, project,
+    whether it is a linked worktree, its own commits and how many aren't pushed.
+
+    A workspace uses its own worktree and every worktree one of its panes is in.
+    A workspace whose own worktree has been removed gets a place marked gone.
+    """
+    listed = herdr_quiet("workspace", "list")
+    if not listed:
+        return []
+    workspaces = {ws["workspace_id"]: ws for ws in listed["workspaces"]}
+    panes = (herdr_quiet("pane", "list") or {}).get("panes", [])
+    cwds = [(p["workspace_id"], p["cwd"].removesuffix(" (deleted)")) for p in panes
+            if p.get("cwd") and p["workspace_id"] in workspaces]
+    roots = {ws["worktree"]["repo_root"] for ws in workspaces.values() if ws.get("worktree")}
+    places, trees_of = [], {}
+    for root in sorted(roots):
+        url = quiet("git", "-C", root, "remote", "get-url", "origin")
+        trees = (herdr_quiet("worktree", "list", "--cwd", root) or {}).get("worktrees", [])
+        if url:
+            trees_of[root] = (project_path(url), default_branch(root), trees)
+
+    def inside(path, tree):
+        return path == tree or path.startswith(tree.rstrip("/") + "/")
+
+    def name(ws):
+        """The workspace as herdr's sidebar shows it: its branch, unless renamed."""
+        label = ws.get("label") or ws["workspace_id"]
+        own = (ws.get("worktree") or {}).get("checkout_path", "")
+        for _, _, trees in trees_of.values():
+            for tree in trees:
+                if (tree["path"] == own and tree.get("is_linked_worktree") and tree.get("branch")
+                        and label == os.path.basename(own.rstrip("/"))):
+                    return tree["branch"]
+        return label
+
+    for project, base, trees in trees_of.values():
+        paths = [t["path"] for t in trees]
+        for tree in trees:
+            users = {tree.get("open_workspace_id")} & workspaces.keys()
+            for ws, cwd in cwds:
+                # The worktree the pane is in is the deepest one around its cwd.
+                if inside(cwd, tree["path"]) and max(
+                        (p for p in paths if inside(cwd, p)), key=len) == tree["path"]:
+                    users.add(ws)
+            if not users:
+                continue
+            commits = own_commits(tree["path"], base)
+            unpushed = int(quiet("git", "-C", tree["path"], "rev-list", "--count",
+                                 "HEAD", "--not", "--remotes") or 0)
+            for ws in sorted(users):
+                places.append({"workspace": ws, "label": name(workspaces[ws]),
+                               "branch": tree.get("branch"), "project": project,
+                               "linked": tree.get("is_linked_worktree", False),
+                               "commits": commits, "unpushed": unpushed, "gone": False})
+
+    for ws in workspaces.values():
+        tree = ws.get("worktree") or {}
+        own = tree.get("checkout_path")
+        if not own or os.path.exists(own) or tree.get("repo_root") not in trees_of:
+            continue
+        review = re.fullmatch(r"mr-(\d+)", os.path.basename(own.rstrip("/")))
+        places.append({"workspace": ws["workspace_id"], "label": name(ws),
+                       "branch": f"mr/{review[1]}" if review else None,
+                       "project": trees_of[tree["repo_root"]][0], "linked": True,
+                       "commits": [], "unpushed": 0, "gone": True})
+    return places
+
+
+def on_host(host, *args):
+    """ssh's argv for running mr-dash on the host; there it works on its own checkouts."""
+    return [host, shlex.join(["env", "MR_DASH_HOST=", "mr-dash", *args])]
+
+
+def herdr_places():
+    host = remote_host()
+    if not host:
+        return local_places()
+    out = quiet("ssh", *on_host(host, "--places"))
+    try:
+        return json.loads(out) if out else []
+    except ValueError:
+        return []
+
+
+def places_of(mr, project, places):
+    change = mr["sourceBranch"].removeprefix("change/")
+    changed = change != mr["sourceBranch"]
+
+    def checked_out(place):
+        return (place["branch"] in (mr["sourceBranch"], f"mr/{mr['iid']}")
+                or any(sha == mr.get("diffHeadSha") or (changed and change in ids)
+                       for sha, ids in place["commits"]))
+
+    return [p for p in places if p["project"] == project and checked_out(p)]
+
+
+def fetch_merged(project, branches, iids):
+    """The project's merged merge requests with one of the source branches or iids."""
+    fields = "iid title webUrl sourceBranch mergedAt author { username }"
+
+    def query(arg, values):
+        data = graphql(f"""
+          query {{
+            project(fullPath: {json.dumps(project)}) {{
+              mergeRequests(state: merged, {arg}: {json.dumps(values)}, first: 100) {{
+                nodes {{ {fields} }}
+              }}
+            }}
+          }}""")
+        return data["project"]["mergeRequests"]["nodes"]
+
+    jobs = [("sourceBranches", branches[i:i + 50]) for i in range(0, len(branches), 50)]
+    jobs += [("iids", iids)] if iids else []
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return [mr for nodes in pool.map(lambda job: query(*job), jobs) for mr in nodes]
+
+
+def merged_places(places, busy):
+    """(place, merged merge request or None) for the worktree workspaces not in busy
+    whose own commits are all merged, or that have none."""
+    left = [p for p in places if p["linked"] and p["workspace"] not in busy]
+    found = []
+    for project in sorted({p["project"] for p in left}):
+        mine = [p for p in left if p["project"] == project]
+        branches, iids = set(), set()
+        for place in mine:
+            branch = place["branch"] or ""
+            if branch.startswith("mr/"):
+                iids.add(branch.removeprefix("mr/"))
+            elif branch:
+                branches.add(branch)
+            for _, ids in place["commits"]:
+                branches.update(f"change/{i}" for i in ids)
+        merged = fetch_merged(project, sorted(branches), sorted(iids)) if branches or iids else []
+        by_branch = {mr["sourceBranch"]: mr for mr in merged}
+        by_iid = {mr["iid"]: mr for mr in merged}
+        for place in mine:
+            branch = place["branch"] or ""
+            whole = (by_iid.get(branch.removeprefix("mr/")) if branch.startswith("mr/")
+                     else by_branch.get(branch))
+            each = [next((by_branch[f"change/{i}"] for i in ids if f"change/{i}" in by_branch), None)
+                    for _, ids in place["commits"]]
+            if whole:
+                found.append((place, whole))
+            elif each and all(each):
+                found.append((place, each[0]))
+            elif not place["commits"]:
+                found.append((place, None))
+            else:
+                found.append((place, False))
+    # A workspace is done when everything it uses is; show its latest merge.
+    done = []
+    for ws in dict.fromkeys(p["workspace"] for p, _ in found):
+        mine = [(p, mr) for p, mr in found if p["workspace"] == ws]
+        if any(mr is False for _, mr in mine):
+            continue
+        merges = [mr for _, mr in mine if mr]
+        place = {**mine[0][0],
+                 "unpushed": sum(p["unpushed"] for p, _ in mine),
+                 "gone": all(p["gone"] for p, _ in mine),
+                 "empty": all(not p["commits"] for p, _ in mine)}
+        done.append((place, max(merges, key=lambda m: m["mergedAt"] or "") if merges else None))
+    return done
+
+
+def focus(workspace):
+    if herdr_quiet("workspace", "focus", workspace) is None:
+        sys.exit(f"mr-dash: couldn't focus herdr workspace {workspace}")
 
 
 class Stack:
@@ -340,7 +595,7 @@ def short(user, me):
     return "you" if user == me else user.split(".")[0]
 
 
-def row(mr, depth, turn, me, show_author):
+def row(mr, depth, turn, me, show_author, home):
     author = mr["author"]["username"]
     involved = author == me or any(r["username"] == me for r in mr["reviewers"]["nodes"])
     mine = me in turn
@@ -384,7 +639,7 @@ def row(mr, depth, turn, me, show_author):
         who = paint("–", DIM)
 
     iid = paint(f"!{mr['iid']}", BOLD if mine else BLUE)
-    left = (f"{marker} {'  ' * depth}{pad(iid, 5)} {ci} {pad(talk, 5)} {pad(version, 6)} {pad(reviewers, 18)} "
+    left = (f"{marker} {paint('⌂', GREEN) if home else ' '} {'  ' * depth}{pad(iid, 5)} {ci} {pad(talk, 5)} {pad(version, 6)} {pad(reviewers, 18)} "
             f"{pad(who, WHO_WIDTH)} {paint(age(mr['updatedAt']).rjust(3), DIM)}  ")
     width = int(os.environ.get("FZF_COLUMNS") or shutil.get_terminal_size((160, 40)).columns)
     room = max(20, width - visible_len(left))
@@ -402,9 +657,14 @@ def fit(text, width):
     return text if len(text) <= width else text[:max(0, width - 1)] + "…"
 
 
-def render(me, stacks, lines):
-    """Append (text, url, project, iid) tuples, outgoing stacks then incoming."""
+def render(me, stacks, places, lines):
+    """Append (text, url, project, iid, workspace) tuples, outgoing stacks then incoming.
+
+    workspace is the herdr workspace the merge request, or for the header any
+    in the stack, is checked out in. Returns the workspaces that have a stack.
+    """
     groups = {"Outgoing": [], "Incoming": []}
+    busy = set()
     for stack in stacks:
         members = list(stack.walk())
         mine = any(stack.mrs[i]["author"]["username"] == me for i, _ in members)
@@ -415,9 +675,9 @@ def render(me, stacks, lines):
         entries.sort(key=lambda e: (
             not any(me in t for t in e[2].values()),
             -max(parse_time(e[0].mrs[i]["updatedAt"]).timestamp() for i, _ in e[1])))
-        lines.append((paint(f"{name} ({len(entries)})", BOLD, MAGENTA), "", "", ""))
+        lines.append((paint(f"{name} ({len(entries)})", BOLD, MAGENTA), "", "", "", ""))
         if not entries:
-            lines.append((paint("  nothing here", DIM), "", "", ""))
+            lines.append((paint("  nothing here", DIM), "", "", "", ""))
         for stack, members, turns in entries:
             root = stack.mrs[stack.root]
             authors = sorted({stack.mrs[i]["author"]["username"] for i, _ in members})
@@ -428,35 +688,70 @@ def render(me, stacks, lines):
                 head += " · @" + ", @".join(authors)
             if yours:
                 head += " · " + paint(f"your turn on {yours}", BOLD, YELLOW)
-            lines.append(("", "", "", ""))
-            lines.append(("  " + paint(head, BOLD), root["webUrl"], stack.project, root["iid"]))
+            homes = {i: places_of(stack.mrs[i], stack.project, places) for i, _ in members}
+            # Tip first: its worktree has the whole stack.
+            found = list({p["workspace"]: p for i, _ in reversed(members) for p in homes[i]}.values())
+            if found:
+                head += " · " + paint("⌂ " + ", ".join(p["label"] for p in found), GREEN)
+            first = found[0]["workspace"] if found else ""
+            lines.append(("", "", "", "", ""))
+            lines.append(("  " + paint(head, BOLD), root["webUrl"], stack.project, root["iid"], first))
             # Tip on top, like Gerrit's relation chain.
             for iid, depth in reversed(members):
                 mr = stack.mrs[iid]
-                lines.append((row(mr, depth, turns[iid], me, len(authors) > 1),
-                              mr["webUrl"], stack.project, iid))
-        lines.append(("", "", "", ""))
+                lines.append((row(mr, depth, turns[iid], me, len(authors) > 1, homes[iid]),
+                              mr["webUrl"], stack.project, iid,
+                              homes[iid][0]["workspace"] if homes[iid] else first))
+            busy.update(p["workspace"] for p in found)
+        lines.append(("", "", "", "", ""))
+    return busy
 
 
 def collect():
-    me, projects = fetch_me()
-    stacks = []
-    for project in projects:
-        found = find_stacks(project, fetch_open(project), me)
-        iids = sorted({i for s in found for i, _ in s.walk()}, key=int)
-        details = fetch_details(project, iids) if iids else {}
-        for stack in found:
-            stack.mrs = details
-        stacks += found
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        # Over ssh this takes a moment; let it run alongside GitLab.
+        places = pool.submit(herdr_places)
+        me, projects = fetch_me()
+        stacks = []
+        for project in projects:
+            found = find_stacks(project, fetch_open(project), me)
+            iids = sorted({i for s in found for i, _ in s.walk()}, key=int)
+            details = fetch_details(project, iids) if iids else {}
+            for stack in found:
+                stack.mrs = details
+            stacks += found
+        places = places.result()
     lines = []
-    render(me, stacks, lines)
+    busy = render(me, stacks, places, lines)
+    render_merged(merged_places(places, busy), lines)
     return lines
+
+
+def render_merged(found, lines):
+    lines.append((paint(f"Merged, still open in herdr ({len(found)})", BOLD, MAGENTA),
+                  "", "", "", ""))
+    if not found:
+        lines.append((paint("  nothing here", DIM), "", "", "", ""))
+    width = max((len(p["label"]) for p, _ in found), default=0)
+    for place, mr in sorted(found, key=lambda f: (f[1] or {}).get("mergedAt") or ""):
+        if mr:
+            what = (f"{paint('!' + mr['iid'], BLUE)} "
+                    f"{paint('merged ' + age(mr['mergedAt']) + ' ago', DIM)}  {mr['title']}")
+        else:
+            what = paint("worktree removed" if place["gone"] else "no commits of its own", DIM)
+        if place["unpushed"]:
+            n = place["unpushed"]
+            what = paint(f"{n} unpushed commit{'s' * (n > 1)} · ", BOLD, YELLOW) + what
+        text = f"  {paint('⌂', GREEN)} {pad(paint(place['label'], BOLD), width)}  {what}"
+        lines.append((text, mr["webUrl"] if mr else "", place["project"],
+                      mr["iid"] if mr else "", place["workspace"]))
+    lines.append(("", "", "", "", ""))
 
 
 def legend():
     return paint("▶ your turn   CI ✔✘●○   threads unresolved/total   "
                  "v3→5 new code since you acted, v3≈5 only rebased   "
-                 "reviewers ✔approved ✘changes ✎reviewed …in review ◌pending", DIM)
+                 "reviewers ✔approved ✘changes ✎reviewed …in review ◌pending   ⌂ open in herdr", DIM)
 
 
 # --- Review worktrees --------------------------------------------------------
@@ -777,29 +1072,87 @@ def markdown(text, width):
     return lines
 
 
+REFRESH_EVERY = 300  # seconds between auto-refreshes, when alt-r turns them on
+
+
+def keys_help(auto, refreshed):
+    state = (f"on, every {REFRESH_EVERY // 60} min" + (f", last {refreshed}" if refreshed else "")
+             if auto else "off")
+    return (f"{legend()}\n"
+            "enter: open in browser · alt-d: diff since you acted · alt-w: herdr worktree"
+            " · alt-g: go to its workspace · alt-n: push to nit"
+            f" · ctrl-r: reload · alt-r: auto-refresh ({state}) · ?: preview")
+
+
+def fzf_post(sock, action):
+    """Send an action to fzf's --listen socket; False if fzf is gone."""
+    body = action.encode()
+    try:
+        with socket.socket(socket.AF_UNIX) as conn:
+            conn.connect(sock)
+            conn.sendall(b"POST / HTTP/1.1\r\nHost: fzf\r\n"
+                         + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            conn.recv(1024)
+        return True
+    except OSError:
+        return False
+
+
+def auto_refresh(sock, lines_file, lines_cmd, wake):
+    """Reload fzf every REFRESH_EVERY seconds while on; alt-r flips it via SIGUSR1."""
+    auto, refreshed = False, None
+    while True:
+        toggled = wake.wait(REFRESH_EVERY if auto else None)
+        if toggled:
+            wake.clear()
+            auto = not auto
+        elif auto:
+            # Fetch first and reload only on success: a failed fetch (GitLab
+            # hiccup, VPN down) keeps the list you have.
+            proc = subprocess.run(lines_cmd, capture_output=True, text=True)
+            if proc.returncode != 0:
+                continue
+            with open(lines_file, "w") as out:
+                out.write(proc.stdout)
+            refreshed = datetime.now().strftime("%H:%M")
+            if not fzf_post(sock, f"reload(cat {shlex.quote(lines_file)})"):
+                return
+        if not fzf_post(sock, "change-header:" + keys_help(auto, refreshed)):
+            return
+
+
 def interactive():
     self_cmd = shlex.join([sys.executable, os.path.abspath(sys.argv[0])])
     preview = f"[ -n {{4}} ] && {self_cmd} --preview {{3}} {{4}}"
+    tmp = tempfile.TemporaryDirectory(prefix="mr-dash-")
+    sock = os.path.join(tmp.name, "fzf.sock")
+    wake = threading.Event()
+    signal.signal(signal.SIGUSR1, lambda *_: wake.set())
+    threading.Thread(
+        target=auto_refresh, daemon=True,
+        args=(sock, os.path.join(tmp.name, "lines"),
+              [sys.executable, os.path.abspath(sys.argv[0]), "--lines"], wake),
+    ).start()
     fzf = subprocess.Popen(
         ["fzf", "--ansi", "--no-sort", "--layout=reverse", "--delimiter=\t",
          "--with-nth=1", "--info=hidden", "--no-separator", "--header-first",
-         f"--header={legend()}\n"
-         "enter: open in browser · alt-d: diff since you acted · alt-w: herdr worktree"
-         " · alt-n: push to nit"
-         " · ctrl-r: reload · ?: preview",
+         f"--listen={sock}", f"--header={keys_help(False, None)}",
          "--preview", preview, "--preview-window=down,60%,hidden,wrap",
          "--bind", "?:toggle-preview",
          "--bind", f"ctrl-r:reload({self_cmd} --lines)",
+         "--bind", f"alt-r:execute-silent(kill -USR1 {os.getpid()})",
          "--bind", "enter:execute-silent([ -n {2} ] && xdg-open {2})",
          "--bind", f"alt-w:execute([ -n {{4}} ] && {self_cmd} --worktree {{3}} {{4}} --pause-on-error)",
          "--bind", f"alt-d:execute([ -n {{4}} ] && {self_cmd} --interdiff {{3}} {{4}} --pause-on-error)",
-         "--bind", f"alt-n:execute([ -n {{4}} ] && {self_cmd} --nit {{3}} {{4}} --pause-on-error)"],
+         "--bind", f"alt-n:execute([ -n {{4}} ] && {self_cmd} --nit {{3}} {{4}} --pause-on-error)",
+         "--bind", f"alt-g:execute-silent([ -n {{5}} ] && {self_cmd} --focus {{5}})"],
         stdin=subprocess.PIPE, text=True,
     )
     for line in collect():
         fzf.stdin.write("\t".join(line) + "\n")
     fzf.stdin.close()
     fzf.wait()
+    tmp.cleanup()
 
 
 def main():
@@ -814,10 +1167,25 @@ def main():
                         help="show what changed since you last acted on the merge request")
     parser.add_argument("--nit", nargs=2, metavar=("PROJECT", "IID"),
                         help="push every version of the merge request to nit, from its worktree")
+    parser.add_argument("--focus", metavar="WORKSPACE", help="focus the herdr workspace")
+    parser.add_argument("--places", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--lines", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--preview", nargs=2, help=argparse.SUPPRESS)
     parser.add_argument("--pause-on-error", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+
+    host = remote_host()
+    if host and (args.worktree or args.interdiff or args.nit or args.focus or args.places):
+        # The checkouts and herdr are over there.
+        tty = ["-t"] if sys.stdin.isatty() and not (args.focus or args.places) else []
+        os.execvp("ssh", ["ssh", *tty, *on_host(host, *sys.argv[1:])])
+
+    if args.places:
+        print(json.dumps(local_places()))
+        return
+    if args.focus:
+        focus(args.focus)
+        return
 
     if args.worktree or args.interdiff or args.nit:
         try:
